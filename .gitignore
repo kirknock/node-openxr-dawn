@@ -1,0 +1,10 @@
+# Build output (scripts/build-dawn-node.sh)
+/out/
+/dawn.node
+/LICENSE.dawn
+
+node_modules/
+*.tgz
+.yalc/
+yalc.lock
+.ccache/

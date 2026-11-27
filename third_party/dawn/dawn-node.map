@@ -1,0 +1,11 @@
+/* What dawn.node exports: only the two Node-API entry points. Node's binary
+   exports its own Abseil, and a global symbol in the executable wins over the
+   same name in an addon, so an exported Abseil here would make Dawn's code run
+   Node's Abseil, a different version with a different layout. */
+{
+  global:
+    napi_register_module_v1;
+    node_api_module_get_api_version_v1;
+  local:
+    *;
+};

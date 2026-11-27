@@ -1,0 +1,68 @@
+# Builds dawn.node and the npm tarball. Called by ci.yml and release.yml.
+name: build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The binary requires the runner's glibc (2.38 on 24.04) or newer.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      DAWN_JOBS: 4
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build ccache
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Cache toolchain (CMake, Go)
+        uses: actions/cache@v4
+        with:
+          path: out/toolchain
+          key: toolchain-${{ hashFiles('scripts/build-dawn-node.sh') }}
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ hashFiles('third_party/dawn/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ hashFiles('third_party/dawn/**') }}-
+            ccache-
+
+      - name: Build dawn.node
+        run: npm run build
+
+      - name: ccache stats
+        run: ccache --show-stats
+
+      - name: Smoke test
+        run: npm run smoke
+
+      - name: Pack
+        run: |
+          mkdir dist
+          npm pack --pack-destination dist
+          ls -la dist dawn.node
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: package
+          path: |
+            dist/*.tgz
+            dawn.node
+          if-no-files-found: error

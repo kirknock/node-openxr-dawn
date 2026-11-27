@@ -1,0 +1,786 @@
+diff --git a/include/dawn/native/VulkanBackend.h b/include/dawn/native/VulkanBackend.h
+index d21766e67..c490c56a4 100644
+--- a/include/dawn/native/VulkanBackend.h
++++ b/include/dawn/native/VulkanBackend.h
+@@ -41,6 +41,39 @@ DAWN_NATIVE_EXPORT VkInstance GetInstance(WGPUDevice device);
+ 
+ DAWN_NATIVE_EXPORT PFN_vkVoidFunction GetInstanceProcAddr(WGPUDevice device, const char* pName);
+ 
++// OpenXR (XR_KHR_vulkan_enable2). An OpenXR swapchain's VkImages belong to the VkDevice in the
++// session's graphics binding, so to render into them without a copy Dawn has to run on that
++// device. Once a bridge is set, the Vulkan backend creates its instance and device through
++// xrCreateVulkanInstanceKHR / xrCreateVulkanDeviceKHR and only exposes the physical device from
++// xrGetVulkanGraphicsDevice2KHR. Set it before the instance discovers adapters.
++// xrGetVulkanGraphicsRequirements2KHR must have been called on the system.
++struct DAWN_NATIVE_EXPORT OpenXrBridge {
++    uint64_t xrInstance = 0;
++    uint64_t xrSystemId = 0;
++};
++DAWN_NATIVE_EXPORT void SetOpenXrBridge(const OpenXrBridge& bridge);
++
++// What XrGraphicsBindingVulkan2KHR needs. The queue index is always 0.
++DAWN_NATIVE_EXPORT VkDevice GetVkDevice(WGPUDevice device);
++DAWN_NATIVE_EXPORT VkPhysicalDevice GetVkPhysicalDevice(WGPUDevice device);
++DAWN_NATIVE_EXPORT uint32_t GetGraphicsQueueFamily(WGPUDevice device);
++
++// Wraps a swapchain image from xrEnumerateSwapchainImages, already waited for with
++// xrWaitSwapchainImage, as a texture. Images pass as uint64_t because VkImage is a different type
++// inside Dawn (vulkan_platform.h) and for users of this header. The image itself is used: no memory is allocated or
++// imported, and Dawn does not own it. OpenXR guarantees COLOR_ATTACHMENT_OPTIMAL at this point
++// and that is the layout Dawn starts from. Returns null if the descriptor is unsuitable.
++DAWN_NATIVE_EXPORT WGPUTexture WrapOpenXrSwapchainImage(WGPUDevice device,
++                                                        const WGPUTextureDescriptor* descriptor,
++                                                        uint64_t vkImage);
++
++// Before xrReleaseSwapchainImage: returns the image to COLOR_ATTACHMENT_OPTIMAL, as OpenXR
++// requires, and submits everything recorded for it. Returns false if the submit failed.
++DAWN_NATIVE_EXPORT bool FinishOpenXrSwapchainImage(WGPUDevice device, WGPUTexture texture);
++
++// The VkImage behind a texture made by WrapOpenXrSwapchainImage.
++DAWN_NATIVE_EXPORT uint64_t GetOpenXrSwapchainImage(WGPUTexture texture);
++
+ // Can be chained in WGPURequestAdapterOptions
+ struct DAWN_NATIVE_EXPORT RequestAdapterOptionsVulkanUUIDs : wgpu::ChainedStruct {
+     RequestAdapterOptionsVulkanUUIDs();
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index e0cb67c3c..f5d7b5040 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -795,6 +795,7 @@ if (DAWN_ENABLE_VULKAN)
+         "vulkan/PipelineLayoutVk.h"
+         "vulkan/PipelineVk.h"
+         "vulkan/QuerySetVk.h"
++        "vulkan/OpenXrBridge.h"
+         "vulkan/QueueVk.h"
+         "vulkan/RefCountedVkHandle.h"
+         "vulkan/RenderPassCache.h"
+@@ -840,6 +841,7 @@ if (DAWN_ENABLE_VULKAN)
+         "vulkan/PipelineCacheVk.cpp"
+         "vulkan/PipelineLayoutVk.cpp"
+         "vulkan/QuerySetVk.cpp"
++        "vulkan/OpenXrBridge.cpp"
+         "vulkan/QueueVk.cpp"
+         "vulkan/RenderPassCache.cpp"
+         "vulkan/RenderPipelineVk.cpp"
+diff --git a/src/dawn/native/vulkan/BackendVk.cpp b/src/dawn/native/vulkan/BackendVk.cpp
+index f55dc878f..b5691dd81 100644
+--- a/src/dawn/native/vulkan/BackendVk.cpp
++++ b/src/dawn/native/vulkan/BackendVk.cpp
+@@ -37,6 +37,7 @@
+ #include "src/dawn/native/ChainUtils.h"
+ #include "src/dawn/native/Instance.h"
+ #include "src/dawn/native/vulkan/DeviceVk.h"
++#include "src/dawn/native/vulkan/OpenXrBridge.h"
+ #include "src/dawn/native/vulkan/PhysicalDeviceVk.h"
+ #include "src/dawn/native/vulkan/UtilsVulkan.h"
+ #include "src/dawn/native/vulkan/VulkanError.h"
+@@ -380,7 +381,14 @@ MaybeError VulkanInstance::Initialize(const InstanceBase* instance, ICD icd) {
+ 
+     *static_cast<VulkanGlobalKnobs*>(&mGlobalInfo) = usedGlobalKnobs;
+ 
+-    DAWN_TRY_ASSIGN(mVkPhysicalDevices, GatherPhysicalDevices(mInstance, mFunctions));
++    if (openxr::IsEnabled()) {
++        // Swapchain images only exist on the device OpenXR picked.
++        ::VkPhysicalDevice physicalDevice = nullptr;
++        DAWN_TRY(openxr::GetPhysicalDevice(mInstance, &physicalDevice));
++        mVkPhysicalDevices = {physicalDevice};
++    } else {
++        DAWN_TRY_ASSIGN(mVkPhysicalDevices, GatherPhysicalDevices(mInstance, mFunctions));
++    }
+ 
+     return {};
+ }
+@@ -480,8 +488,12 @@ ResultOrError<VulkanGlobalKnobs> VulkanInstance::CreateVkInstance(const Instance
+         createInfoChain.Add(&validationFeatures, VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT);
+     }
+ 
+-    DAWN_TRY(CheckVkSuccess(mFunctions.CreateInstance(&createInfo, nullptr, &mInstance),
+-                            "vkCreateInstance"));
++    if (openxr::IsEnabled()) {
++        DAWN_TRY(openxr::CreateInstance(mFunctions.GetInstanceProcAddr, &createInfo, &mInstance));
++    } else {
++        DAWN_TRY(CheckVkSuccess(mFunctions.CreateInstance(&createInfo, nullptr, &mInstance),
++                                "vkCreateInstance"));
++    }
+     DAWN_INVALID_IF(mInstance == VK_NULL_HANDLE, "Failed to create VkInstance");
+ 
+     return usedKnobs;
+diff --git a/src/dawn/native/vulkan/DeviceVk.cpp b/src/dawn/native/vulkan/DeviceVk.cpp
+index 328b9f38c..cea6beb6a 100644
+--- a/src/dawn/native/vulkan/DeviceVk.cpp
++++ b/src/dawn/native/vulkan/DeviceVk.cpp
+@@ -50,6 +50,7 @@
+ #include "src/dawn/native/vulkan/FencedDeleter.h"
+ #include "src/dawn/native/vulkan/FramebufferCache.h"
+ #include "src/dawn/native/vulkan/FramebufferFetchHelper.h"
++#include "src/dawn/native/vulkan/OpenXrBridge.h"
+ #include "src/dawn/native/vulkan/PhysicalDeviceVk.h"
+ #include "src/dawn/native/vulkan/PipelineCacheVk.h"
+ #include "src/dawn/native/vulkan/PipelineLayoutVk.h"
+@@ -898,8 +899,13 @@ ResultOrError<VulkanDeviceKnobs> Device::CreateDevice(VkPhysicalDevice vkPhysica
+     createInfo.ppEnabledExtensionNames = extensionNames.data();
+     createInfo.pEnabledFeatures = nullptr;
+ 
+-    DAWN_TRY(CheckVkSuccess(fn.CreateDevice(vkPhysicalDevice, &createInfo, nullptr, &mVkDevice),
+-                            "vkCreateDevice"));
++    if (openxr::IsEnabled()) {
++        DAWN_TRY(openxr::CreateDevice(fn.GetInstanceProcAddr, vkPhysicalDevice, &createInfo,
++                                      &mVkDevice));
++    } else {
++        DAWN_TRY(CheckVkSuccess(fn.CreateDevice(vkPhysicalDevice, &createInfo, nullptr, &mVkDevice),
++                                "vkCreateDevice"));
++    }
+ 
+     return usedKnobs;
+ }
+diff --git a/src/dawn/native/vulkan/OpenXrBridge.cpp b/src/dawn/native/vulkan/OpenXrBridge.cpp
+new file mode 100644
+index 000000000..ea771cbab
+--- /dev/null
++++ b/src/dawn/native/vulkan/OpenXrBridge.cpp
+@@ -0,0 +1,192 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/vulkan/OpenXrBridge.h"
++
++#include <dlfcn.h>
++
++#include <cstdint>
++
++#include "dawn/native/VulkanBackend.h"
++#include "src/dawn/native/vulkan/VulkanError.h"
++
++namespace dawn::native::vulkan {
++
++namespace openxr {
++namespace {
++
++// The few OpenXR declarations needed, from openxr_platform.h (XR_KHR_vulkan_enable2): Dawn has no
++// dependency on the OpenXR headers.
++using XrResult = int32_t;
++using XrInstance = uint64_t;
++using XrSystemId = uint64_t;
++constexpr int32_t XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR = 1000090000;
++constexpr int32_t XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR = 1000090001;
++constexpr int32_t XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR = 1000090003;
++
++struct XrVulkanInstanceCreateInfoKHR {
++    int32_t type;
++    const void* next;
++    XrSystemId systemId;
++    uint64_t createFlags;
++    PFN_vkGetInstanceProcAddr pfnGetInstanceProcAddr;
++    const VkInstanceCreateInfo* vulkanCreateInfo;
++    const VkAllocationCallbacks* vulkanAllocator;
++};
++
++struct XrVulkanDeviceCreateInfoKHR {
++    int32_t type;
++    const void* next;
++    XrSystemId systemId;
++    uint64_t createFlags;
++    PFN_vkGetInstanceProcAddr pfnGetInstanceProcAddr;
++    ::VkPhysicalDevice vulkanPhysicalDevice;
++    const VkDeviceCreateInfo* vulkanCreateInfo;
++    const VkAllocationCallbacks* vulkanAllocator;
++};
++
++struct XrVulkanGraphicsDeviceGetInfoKHR {
++    int32_t type;
++    const void* next;
++    XrSystemId systemId;
++    ::VkInstance vulkanInstance;
++};
++
++using PFN_xrVoidFunction = void (*)();
++using PFN_xrGetInstanceProcAddr = XrResult (*)(XrInstance, const char*, PFN_xrVoidFunction*);
++using PFN_xrCreateVulkanInstanceKHR = XrResult (*)(XrInstance,
++                                                   const XrVulkanInstanceCreateInfoKHR*,
++                                                   ::VkInstance*,
++                                                   ::VkResult*);
++using PFN_xrCreateVulkanDeviceKHR = XrResult (*)(XrInstance,
++                                                 const XrVulkanDeviceCreateInfoKHR*,
++                                                 ::VkDevice*,
++                                                 ::VkResult*);
++using PFN_xrGetVulkanGraphicsDevice2KHR = XrResult (*)(XrInstance,
++                                                       const XrVulkanGraphicsDeviceGetInfoKHR*,
++                                                       ::VkPhysicalDevice*);
++
++OpenXrBridge gBridge;
++
++MaybeError XrFailure(const char* call, XrResult result) {
++    return DAWN_UNRECOVERABLE_ERROR("%s failed (XrResult %d)", call, result);
++}
++
++// Resolves an instance function through the loader the application already loaded.
++template <typename Fn>
++MaybeError GetFunction(const char* name, Fn* out) {
++    void* loader = dlopen("libopenxr_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
++    if (loader == nullptr) {
++        return DAWN_UNRECOVERABLE_ERROR("The OpenXR loader is not loaded in this process");
++    }
++    auto getProcAddr =
++        reinterpret_cast<PFN_xrGetInstanceProcAddr>(dlsym(loader, "xrGetInstanceProcAddr"));
++    dlclose(loader);
++    if (getProcAddr == nullptr) {
++        return DAWN_UNRECOVERABLE_ERROR("xrGetInstanceProcAddr not found");
++    }
++
++    PFN_xrVoidFunction function = nullptr;
++    XrResult result = getProcAddr(gBridge.xrInstance, name, &function);
++    if (result < 0 || function == nullptr) {
++        return XrFailure(name, result);
++    }
++    *out = reinterpret_cast<Fn>(function);
++    return {};
++}
++
++}  // namespace
++
++bool IsEnabled() {
++    return gBridge.xrInstance != 0;
++}
++
++MaybeError CreateInstance(PFN_vkGetInstanceProcAddr getInstanceProcAddr,
++                          const VkInstanceCreateInfo* createInfo,
++                          ::VkInstance* instance) {
++    PFN_xrCreateVulkanInstanceKHR create;
++    DAWN_TRY(GetFunction("xrCreateVulkanInstanceKHR", &create));
++
++    XrVulkanInstanceCreateInfoKHR info{};
++    info.type = XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR;
++    info.systemId = gBridge.xrSystemId;
++    info.pfnGetInstanceProcAddr = getInstanceProcAddr;
++    info.vulkanCreateInfo = createInfo;
++
++    ::VkResult vkResult = VK_SUCCESS;
++    XrResult result = create(gBridge.xrInstance, &info, instance, &vkResult);
++    if (result < 0) {
++        return XrFailure("xrCreateVulkanInstanceKHR", result);
++    }
++    return CheckVkSuccess(vkResult, "vkCreateInstance (through OpenXR)");
++}
++
++MaybeError GetPhysicalDevice(::VkInstance instance, ::VkPhysicalDevice* physicalDevice) {
++    PFN_xrGetVulkanGraphicsDevice2KHR get;
++    DAWN_TRY(GetFunction("xrGetVulkanGraphicsDevice2KHR", &get));
++
++    XrVulkanGraphicsDeviceGetInfoKHR info{};
++    info.type = XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR;
++    info.systemId = gBridge.xrSystemId;
++    info.vulkanInstance = instance;
++
++    XrResult result = get(gBridge.xrInstance, &info, physicalDevice);
++    if (result < 0) {
++        return XrFailure("xrGetVulkanGraphicsDevice2KHR", result);
++    }
++    return {};
++}
++
++MaybeError CreateDevice(PFN_vkGetInstanceProcAddr getInstanceProcAddr,
++                        ::VkPhysicalDevice physicalDevice,
++                        const VkDeviceCreateInfo* createInfo,
++                        ::VkDevice* device) {
++    PFN_xrCreateVulkanDeviceKHR create;
++    DAWN_TRY(GetFunction("xrCreateVulkanDeviceKHR", &create));
++
++    XrVulkanDeviceCreateInfoKHR info{};
++    info.type = XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR;
++    info.systemId = gBridge.xrSystemId;
++    info.pfnGetInstanceProcAddr = getInstanceProcAddr;
++    info.vulkanPhysicalDevice = physicalDevice;
++    info.vulkanCreateInfo = createInfo;
++
++    ::VkResult vkResult = VK_SUCCESS;
++    XrResult result = create(gBridge.xrInstance, &info, device, &vkResult);
++    if (result < 0) {
++        return XrFailure("xrCreateVulkanDeviceKHR", result);
++    }
++    return CheckVkSuccess(vkResult, "vkCreateDevice (through OpenXR)");
++}
++
++}  // namespace openxr
++
++void SetOpenXrBridge(const OpenXrBridge& bridge) {
++    openxr::gBridge = bridge;
++}
++
++}  // namespace dawn::native::vulkan
+diff --git a/src/dawn/native/vulkan/OpenXrBridge.h b/src/dawn/native/vulkan/OpenXrBridge.h
+new file mode 100644
+index 000000000..915135eb0
+--- /dev/null
++++ b/src/dawn/native/vulkan/OpenXrBridge.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_VULKAN_OPENXRBRIDGE_H_
++#define SRC_DAWN_NATIVE_VULKAN_OPENXRBRIDGE_H_
++
++#include "src/dawn/common/vulkan_platform.h"
++#include "src/dawn/native/Error.h"
++
++namespace dawn::native::vulkan::openxr {
++
++// Whether SetOpenXrBridge was called: Vulkan objects are then created through OpenXR.
++bool IsEnabled();
++
++MaybeError CreateInstance(PFN_vkGetInstanceProcAddr getInstanceProcAddr,
++                          const VkInstanceCreateInfo* createInfo,
++                          ::VkInstance* instance);
++MaybeError GetPhysicalDevice(::VkInstance instance, ::VkPhysicalDevice* physicalDevice);
++MaybeError CreateDevice(PFN_vkGetInstanceProcAddr getInstanceProcAddr,
++                        ::VkPhysicalDevice physicalDevice,
++                        const VkDeviceCreateInfo* createInfo,
++                        ::VkDevice* device);
++
++}  // namespace dawn::native::vulkan::openxr
++
++#endif  // SRC_DAWN_NATIVE_VULKAN_OPENXRBRIDGE_H_
+diff --git a/src/dawn/native/vulkan/TextureVk.cpp b/src/dawn/native/vulkan/TextureVk.cpp
+index 26678f33f..07cfe060b 100644
+--- a/src/dawn/native/vulkan/TextureVk.cpp
++++ b/src/dawn/native/vulkan/TextureVk.cpp
+@@ -1615,6 +1615,19 @@ Ref<SwapChainTexture> SwapChainTexture::Create(Device* device,
+     return texture;
+ }
+ 
++// static
++Ref<SwapChainTexture> SwapChainTexture::CreateForOpenXr(
++    Device* device,
++    const UnpackedPtr<TextureDescriptor>& descriptor,
++    VkImage nativeImage) {
++    Ref<SwapChainTexture> texture = AcquireRef(new SwapChainTexture(device, descriptor));
++    texture->mHandle = nativeImage;
++    texture->mSubresourceLastSyncInfos.Fill(
++        {wgpu::TextureUsage::RenderAttachment, wgpu::ShaderStage::None});
++    texture->SetLabelHelper("Dawn_OpenXrSwapchainTexture");
++    return texture;
++}
++
+ void SwapChainTexture::Initialize(VkImage nativeImage) {
+     mHandle = nativeImage;
+     mSubresourceLastSyncInfos.Fill({kPresentAcquireTextureUsage, wgpu::ShaderStage::None});
+diff --git a/src/dawn/native/vulkan/TextureVk.h b/src/dawn/native/vulkan/TextureVk.h
+index 697cb6ea2..ad1659de1 100644
+--- a/src/dawn/native/vulkan/TextureVk.h
++++ b/src/dawn/native/vulkan/TextureVk.h
+@@ -200,6 +200,12 @@ class SwapChainTexture final : public Texture {
+                                         const UnpackedPtr<TextureDescriptor>& descriptor,
+                                         VkImage nativeImage);
+ 
++    // For a VkImage from an OpenXR swapchain, which is handed over in
++    // VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL rather than by a presentation engine.
++    static Ref<SwapChainTexture> CreateForOpenXr(Device* device,
++                                                 const UnpackedPtr<TextureDescriptor>& descriptor,
++                                                 VkImage nativeImage);
++
+   private:
+     using Texture::Texture;
+     void Initialize(VkImage nativeImage);
+diff --git a/src/dawn/native/vulkan/VulkanBackend.cpp b/src/dawn/native/vulkan/VulkanBackend.cpp
+index 3859eeb61..af5b440f6 100644
+--- a/src/dawn/native/vulkan/VulkanBackend.cpp
++++ b/src/dawn/native/vulkan/VulkanBackend.cpp
+@@ -38,6 +38,8 @@
+ // Must be after vulkan_platform
+ #include "dawn/native/VulkanBackend.h"
+ #include "src/dawn/native/vulkan/DeviceVk.h"
++#include "src/dawn/native/vulkan/PhysicalDeviceVk.h"
++#include "src/dawn/native/vulkan/QueueVk.h"
+ #include "src/dawn/native/vulkan/TextureVk.h"
+ 
+ namespace dawn::native::vulkan {
+@@ -57,6 +59,49 @@ DAWN_NATIVE_EXPORT PFN_vkVoidFunction GetInstanceProcAddr(WGPUDevice device, con
+     return (*backendDevice->fn.GetInstanceProcAddr)(backendDevice->GetVkInstance(), pName);
+ }
+ 
++VkPhysicalDevice GetVkPhysicalDevice(WGPUDevice device) {
++    Device* backendDevice = ToBackend(FromAPI(device));
++    return ToBackend(backendDevice->GetPhysicalDevice())->GetVkPhysicalDevice();
++}
++
++uint32_t GetGraphicsQueueFamily(WGPUDevice device) {
++    return ToBackend(FromAPI(device))->GetGraphicsQueueFamily();
++}
++
++WGPUTexture WrapOpenXrSwapchainImage(WGPUDevice device,
++                                     const WGPUTextureDescriptor* descriptor,
++                                     uint64_t vkImage) {
++    Device* backendDevice = ToBackend(FromAPI(device));
++    auto deviceGuard = backendDevice->GetGuard();
++
++    TextureDescriptor withDefaults = WithTrivialFrontendDefaults(*FromAPI(descriptor));
++    UnpackedPtr<TextureDescriptor> unpacked = Unpack(&withDefaults);
++    if (backendDevice->ConsumedError(ValidateTextureDescriptor(backendDevice, unpacked))) {
++        return nullptr;
++    }
++    Ref<SwapChainTexture> texture = SwapChainTexture::CreateForOpenXr(
++        backendDevice, unpacked,
++        VkImage::CreateFromHandle(reinterpret_cast<::VkImage>(static_cast<uintptr_t>(vkImage))));
++    return ToAPI(ReturnToAPI(std::move(texture)));
++}
++
++bool FinishOpenXrSwapchainImage(WGPUDevice device, WGPUTexture texture) {
++    Device* backendDevice = ToBackend(FromAPI(device));
++    auto deviceGuard = backendDevice->GetGuard();
++
++    Texture* backendTexture = ToBackend(FromAPI(texture));
++    Queue* queue = ToBackend(backendDevice->GetQueue());
++    backendTexture->TransitionUsageNow(queue->GetPendingRecordingContext(),
++                                       wgpu::TextureUsage::RenderAttachment,
++                                       wgpu::ShaderStage::None,
++                                       backendTexture->GetAllSubresources());
++    return !backendDevice->ConsumedError(queue->SubmitPendingCommands());
++}
++
++uint64_t GetOpenXrSwapchainImage(WGPUTexture texture) {
++    return reinterpret_cast<uintptr_t>(ToBackend(FromAPI(texture))->GetHandle().GetHandle());
++}
++
+ RequestAdapterOptionsVulkanUUIDs::RequestAdapterOptionsVulkanUUIDs() {
+     sType = wgpu::SType::RequestAdapterOptionsVulkanUUIDs;
+ }
+diff --git a/src/dawn/node/Module.cpp b/src/dawn/node/Module.cpp
+index cb70833c7..27c0ce06b 100644
+--- a/src/dawn/node/Module.cpp
++++ b/src/dawn/node/Module.cpp
+@@ -34,6 +34,7 @@
+ #include "dawn/dawn_proc.h"
+ #include "src/dawn/node/binding/Flags.h"
+ #include "src/dawn/node/binding/GPU.h"
++#include "src/dawn/node/binding/OpenXr.h"
+ 
+ #ifdef DAWN_EMIT_COVERAGE
+ extern "C" {
+@@ -112,6 +113,9 @@ NAPI_MODULE_EXPORT Napi::Object Initialize(Napi::Env env, Napi::Object exports)
+     // Export function that creates and returns the wgpu::interop::GPU interface
+     exports.Set(Napi::String::New(env, "create"), Napi::Function::New<CreateGPU>(env));
+ 
++    // Zero-copy rendering into OpenXR swapchains.
++    exports.Set(Napi::String::New(env, "xr"), wgpu::binding::CreateOpenXrExports(env));
++
+ #ifdef DAWN_EMIT_COVERAGE
+     Coverage* coverage = new Coverage();
+     auto coverage_provider = Napi::Object::New(env);
+diff --git a/src/dawn/node/binding/CMakeLists.txt b/src/dawn/node/binding/CMakeLists.txt
+index 3033b4c24..1b5cf9937 100644
+--- a/src/dawn/node/binding/CMakeLists.txt
++++ b/src/dawn/node/binding/CMakeLists.txt
+@@ -37,6 +37,8 @@ add_library(dawn_node_binding STATIC
+     "Flags.cpp"
+     "Flags.h"
+     "GPU.cpp"
++    "OpenXr.cpp"
++    "OpenXr.h"
+     "GPU.h"
+     "GPUAdapter.cpp"
+     "GPUAdapter.h"
+@@ -112,4 +114,6 @@ target_link_libraries(dawn_node_binding
+         dawn_shared_utils
+         dawn_warnings_config
+         dawn::dawn_wgpu_utils
++        Vulkan::Headers
++        dawn_native
+ )
+diff --git a/src/dawn/node/binding/GPUDevice.h b/src/dawn/node/binding/GPUDevice.h
+index 5e048d595..da5acabb4 100644
+--- a/src/dawn/node/binding/GPUDevice.h
++++ b/src/dawn/node/binding/GPUDevice.h
+@@ -64,6 +64,10 @@ class GPUDevice final : public interop::GPUDevice, EventTarget {
+ 
+     void ForceLoss(wgpu::DeviceLostReason reason, const char* message);
+ 
++    // Implicit cast operator to Dawn GPU object
++    // NOLINTNEXTLINE(google-explicit-constructor)
++    inline operator const wgpu::Device&() const { return device_; }
++
+     // interop::GPUDevice interface compliance
+     interop::Interface<interop::GPUSupportedFeatures> getFeatures(Napi::Env) override;
+     interop::Interface<interop::GPUSupportedLimits> getLimits(Napi::Env) override;
+diff --git a/src/dawn/node/binding/OpenXr.cpp b/src/dawn/node/binding/OpenXr.cpp
+new file mode 100644
+index 000000000..0f19ac7f3
+--- /dev/null
++++ b/src/dawn/node/binding/OpenXr.cpp
+@@ -0,0 +1,179 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/node/binding/OpenXr.h"
++
++#include <webgpu/webgpu_cpp.h>
++
++#include <string>
++
++#include "dawn/native/VulkanBackend.h"
++#include "src/dawn/node/binding/Converter.h"
++#include "src/dawn/node/binding/GPUDevice.h"
++#include "src/dawn/node/binding/GPUTexture.h"
++#include "src/dawn/node/interop/WebGPU.h"
++
++namespace wgpu::binding {
++namespace {
++
++bool BigIntArg(const Napi::CallbackInfo& info, size_t index, uint64_t* out) {
++    if (!info[index].IsBigInt()) {
++        Napi::TypeError::New(info.Env(), "expected a bigint").ThrowAsJavaScriptException();
++        return false;
++    }
++    bool lossless = false;
++    *out = info[index].As<Napi::BigInt>().Uint64Value(&lossless);
++    if (!lossless) {
++        Napi::RangeError::New(info.Env(), "bigint out of range").ThrowAsJavaScriptException();
++    }
++    return lossless;
++}
++
++wgpu::Device DeviceArg(const Napi::CallbackInfo& info, size_t index) {
++    auto* device = info[index].IsObject()
++                       ? interop::GPUDevice::Unwrap(info[index].As<Napi::Object>())
++                       : nullptr;
++    if (device == nullptr) {
++        Napi::TypeError::New(info.Env(), "expected a GPUDevice").ThrowAsJavaScriptException();
++        return nullptr;
++    }
++    return *static_cast<GPUDevice*>(device);
++}
++
++wgpu::Texture TextureArg(const Napi::CallbackInfo& info, size_t index) {
++    auto* texture = info[index].IsObject()
++                        ? interop::GPUTexture::Unwrap(info[index].As<Napi::Object>())
++                        : nullptr;
++    if (texture == nullptr) {
++        Napi::TypeError::New(info.Env(), "expected a GPUTexture").ThrowAsJavaScriptException();
++        return nullptr;
++    }
++    return *static_cast<GPUTexture*>(texture);
++}
++
++Napi::Value SetBridge(const Napi::CallbackInfo& info) {
++    dawn::native::vulkan::OpenXrBridge bridge;
++    if (!BigIntArg(info, 0, &bridge.xrInstance) || !BigIntArg(info, 1, &bridge.xrSystemId)) {
++        return info.Env().Undefined();
++    }
++    dawn::native::vulkan::SetOpenXrBridge(bridge);
++    return info.Env().Undefined();
++}
++
++Napi::Value DeviceHandles(const Napi::CallbackInfo& info) {
++    Napi::Env env = info.Env();
++    wgpu::Device device = DeviceArg(info, 0);
++    if (!device) {
++        return env.Undefined();
++    }
++    WGPUDevice raw = device.Get();
++    auto handles = Napi::Object::New(env);
++    auto address = [&](const void* handle) {
++        return Napi::BigInt::New(env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle)));
++    };
++    handles.Set("instance", address(dawn::native::vulkan::GetInstance(raw)));
++    handles.Set("physicalDevice", address(dawn::native::vulkan::GetVkPhysicalDevice(raw)));
++    handles.Set("device", address(dawn::native::vulkan::GetVkDevice(raw)));
++    handles.Set("queueFamilyIndex",
++                Napi::Number::New(env, dawn::native::vulkan::GetGraphicsQueueFamily(raw)));
++    handles.Set("queueIndex", Napi::Number::New(env, 0));
++    return handles;
++}
++
++// (device, vkImage: bigint, { width, height, format, usage })
++Napi::Value WrapSwapchainImage(const Napi::CallbackInfo& info) {
++    Napi::Env env = info.Env();
++    wgpu::Device device = DeviceArg(info, 0);
++    uint64_t image = 0;
++    if (!device || !BigIntArg(info, 1, &image)) {
++        return env.Undefined();
++    }
++    if (!info[2].IsObject()) {
++        Napi::TypeError::New(env, "expected a descriptor").ThrowAsJavaScriptException();
++        return env.Undefined();
++    }
++    auto js = info[2].As<Napi::Object>();
++    interop::GPUTextureFormat format;
++    if (!interop::Converter<interop::GPUTextureFormat>::FromString(
++            js.Get("format").ToString().Utf8Value(), format)) {
++        Napi::TypeError::New(env, "unknown texture format").ThrowAsJavaScriptException();
++        return env.Undefined();
++    }
++    Converter conv(env, device);
++    wgpu::TextureDescriptor desc{};
++    desc.size.width = js.Get("width").ToNumber().Uint32Value();
++    desc.size.height = js.Get("height").ToNumber().Uint32Value();
++    desc.size.depthOrArrayLayers = js.Get("layers").ToNumber().Uint32Value();
++    desc.usage = static_cast<wgpu::TextureUsage>(js.Get("usage").ToNumber().Uint32Value());
++    if (!conv(desc.format, format)) {
++        return env.Undefined();
++    }
++    wgpu::Texture texture = wgpu::Texture::Acquire(dawn::native::vulkan::WrapOpenXrSwapchainImage(
++        device.Get(), reinterpret_cast<const WGPUTextureDescriptor*>(&desc), image));
++    if (!texture) {
++        Napi::Error::New(env, "wrapSwapchainImage: invalid descriptor").ThrowAsJavaScriptException();
++        return env.Undefined();
++    }
++    return interop::GPUTexture::Create<GPUTexture>(env, device, desc, texture);
++}
++
++Napi::Value FinishSwapchainImage(const Napi::CallbackInfo& info) {
++    Napi::Env env = info.Env();
++    wgpu::Device device = DeviceArg(info, 0);
++    if (!device) {
++        return env.Undefined();
++    }
++    wgpu::Texture texture = TextureArg(info, 1);
++    if (!texture) {
++        return env.Undefined();
++    }
++    bool ok = dawn::native::vulkan::FinishOpenXrSwapchainImage(device.Get(), texture.Get());
++    return Napi::Boolean::New(env, ok);
++}
++
++Napi::Value SwapchainImageHandle(const Napi::CallbackInfo& info) {
++    Napi::Env env = info.Env();
++    wgpu::Texture texture = TextureArg(info, 0);
++    if (!texture) {
++        return env.Undefined();
++    }
++    return Napi::BigInt::New(env, dawn::native::vulkan::GetOpenXrSwapchainImage(texture.Get()));
++}
++
++}  // namespace
++
++Napi::Object CreateOpenXrExports(Napi::Env env) {
++    auto xr = Napi::Object::New(env);
++    xr.Set("setBridge", Napi::Function::New<SetBridge>(env));
++    xr.Set("deviceHandles", Napi::Function::New<DeviceHandles>(env));
++    xr.Set("wrapSwapchainImage", Napi::Function::New<WrapSwapchainImage>(env));
++    xr.Set("finishSwapchainImage", Napi::Function::New<FinishSwapchainImage>(env));
++    xr.Set("swapchainImageHandle", Napi::Function::New<SwapchainImageHandle>(env));
++    return xr;
++}
++
++}  // namespace wgpu::binding
+diff --git a/src/dawn/node/binding/OpenXr.h b/src/dawn/node/binding/OpenXr.h
+new file mode 100644
+index 000000000..277d28678
+--- /dev/null
++++ b/src/dawn/node/binding/OpenXr.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NODE_BINDING_OPENXR_H_
++#define SRC_DAWN_NODE_BINDING_OPENXR_H_
++
++#include "src/dawn/node/interop/NodeAPI.h"
++
++namespace wgpu::binding {
++
++// The `xr` export of dawn.node: zero-copy rendering into OpenXR swapchains.
++//   setBridge(xrInstance: bigint, xrSystemId: bigint): route Vulkan creation through OpenXR
++//   deviceHandles(device: GPUDevice): the fields of XrGraphicsBindingVulkan2KHR
++//   wrapSwapchainImage(device, vkImage: bigint, descriptor): a GPUTexture on that very image
++//   finishSwapchainImage(device, texture): call before xrReleaseSwapchainImage
++//   swapchainImageHandle(texture): bigint, the VkImage behind a wrapped texture
++Napi::Object CreateOpenXrExports(Napi::Env env);
++
++}  // namespace wgpu::binding
++
++#endif  // SRC_DAWN_NODE_BINDING_OPENXR_H_

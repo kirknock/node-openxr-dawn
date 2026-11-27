@@ -1,0 +1,47 @@
+{
+  "name": "@kirknock/node-openxr-dawn",
+  "version": "0.3.0",
+  "description": "Patched dawn.node for Linux x64 (glibc): WebGPU rendering into OpenXR swapchain images. Built by scripts/build-dawn-node.sh.",
+  "keywords": [
+    "webgpu",
+    "dawn",
+    "openxr",
+    "vulkan",
+    "xr",
+    "node-api"
+  ],
+  "license": "BSD-3-Clause",
+  "author": "kirknock",
+  "homepage": "https://github.com/kirknock/node-openxr-dawn#readme",
+  "bugs": {
+    "url": "https://github.com/kirknock/node-openxr-dawn/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kirknock/node-openxr-dawn.git"
+  },
+  "main": "dawn.node",
+  "files": [
+    "dawn.node",
+    "LICENSE.dawn"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "scripts/build-dawn-node.sh",
+    "smoke": "node -e \"const d = require('./'); for (const k of ['create', 'globals']) if (!(k in d)) throw new Error('dawn.node lacks ' + k); console.log('dawn.node exports:', Object.keys(d).join(', '))\""
+  }
+}

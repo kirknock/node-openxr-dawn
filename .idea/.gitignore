@@ -1,0 +1,4 @@
+# Per-user state (shared: modules, vcs, runConfigurations)
+/workspace.xml
+/shelf/
+/usage.statistics.xml
