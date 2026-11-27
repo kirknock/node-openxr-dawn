@@ -47,12 +47,13 @@ jobs:
       - name: Update npm
         run: npm install -g npm@11
 
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: package
 
+      # "./" keeps npm from reading "dist/x.tgz" as a GitHub user/repo spec.
       - name: Publish to npm
-        run: npm publish dist/*.tgz --access public
+        run: npm publish ./dist/*.tgz --access public
 
       - name: GitHub Release
         env:

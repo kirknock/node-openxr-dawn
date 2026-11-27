@@ -30,13 +30,13 @@ jobs:
           node-version: 24
 
       - name: Cache toolchain (CMake, Go)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: out/toolchain
           key: toolchain-${{ hashFiles('scripts/build-dawn-node.sh') }}
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-${{ hashFiles('third_party/dawn/**') }}-${{ github.run_id }}
@@ -59,7 +59,7 @@ jobs:
           npm pack --pack-destination dist
           ls -la dist dawn.node
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: package
           path: |
