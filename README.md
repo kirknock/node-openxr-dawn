@@ -20,6 +20,17 @@ const dawn = require('@kirknock/node-openxr-dawn'); // { create, globals, xr }
 - A Vulkan driver and loader (`libvulkan.so.1`), which are loaded at runtime
 - Node.js 18 or later. The addon uses Node-API, so one binary works with every Node version.
 
+## Dawn source
+
+| | |
+|---|---|
+| Repository | https://dawn.googlesource.com/dawn |
+| Branch | `main` (first in Chromium release branch `chromium/8144`) |
+| Commit | [`0a17724d8378360d9c2235d87a5d6e19a6b6b262`](https://dawn.googlesource.com/dawn/+/0a17724d8378360d9c2235d87a5d6e19a6b6b262) (2026-11-04) |
+| Patches | `third_party/dawn/patches/0001-openxr-swapchain-interop.patch` |
+
+The commit is pinned in `third_party/dawn/COMMIT`; update this table when it changes.
+
 ## Building
 
 ```bash
