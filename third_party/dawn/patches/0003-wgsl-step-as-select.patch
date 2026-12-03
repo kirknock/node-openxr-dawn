@@ -1,0 +1,63 @@
+diff --git a/src/tint/lang/spirv/writer/raise/builtin_polyfill.cc b/src/tint/lang/spirv/writer/raise/builtin_polyfill.cc
+index 8d769d007..57fa9cf8a 100644
+--- a/src/tint/lang/spirv/writer/raise/builtin_polyfill.cc
++++ b/src/tint/lang/spirv/writer/raise/builtin_polyfill.cc
+@@ -256,6 +256,11 @@ struct State {
+                     case core::BuiltinFn::kSelect:
+                         worklist.push_back([this, builtin] { Select(builtin); });
+                         break;
++                    case core::BuiltinFn::kStep:
++                        if (config.step_as_select) {
++                            worklist.push_back([this, builtin] { Step(builtin); });
++                        }
++                        break;
+                     case core::BuiltinFn::kSubgroupBroadcast:
+                         worklist.push_back([this, builtin] { SubgroupBroadcast(builtin); });
+                         break;
+@@ -695,6 +700,32 @@ struct State {
+         builtin->Destroy();
+     }
+ 
++    /// node-openxr: `step(edge, x)` as WGSL defines it, 1 if edge <= x and 0 otherwise, so a NaN
++    /// x gives 0 (as on D3D and Metal), where GLSL.std.450 Step ("0 if x < edge") gives 1.
++    /// @param builtin the builtin call instruction
++    void Step(core::ir::CoreBuiltinCall* builtin) {
++        auto* result_ty = builtin->Result()->Type();
++        core::ir::Value* cond = nullptr;
++        core::ir::Constant* one = nullptr;
++        core::ir::Constant* zero = nullptr;
++        b.InsertBefore(builtin, [&] {
++            cond = b.LessThanEqual(builtin->Args()[0], builtin->Args()[1]);
++            if (result_ty->DeepestElement()->Is<core::type::F16>()) {
++                one = b.MatchWidth(1_h, result_ty);
++                zero = b.MatchWidth(0_h, result_ty);
++            } else {
++                one = b.MatchWidth(1_f, result_ty);
++                zero = b.MatchWidth(0_f, result_ty);
++            }
++        });
++        // spirv.select takes (condition, true_operand, false_operand); the condition has the
++        // operands' width, as edge and x do.
++        auto* call = b.CallWithResult<spirv::ir::BuiltinCall>(
++            builtin->DetachResult(), spirv::BuiltinFn::kSelect, Vector<core::ir::Value*, 3>{cond, one, zero});
++        call->InsertBefore(builtin);
++        builtin->Destroy();
++    }
++
+     /// ImageOperands represents the optional image operands for an image instruction.
+     struct ImageOperands {
+         /// Bias
+diff --git a/src/tint/lang/spirv/writer/raise/builtin_polyfill.h b/src/tint/lang/spirv/writer/raise/builtin_polyfill.h
+index 9c55d5baa..c74ffbca5 100644
+--- a/src/tint/lang/spirv/writer/raise/builtin_polyfill.h
++++ b/src/tint/lang/spirv/writer/raise/builtin_polyfill.h
+@@ -46,6 +46,9 @@ struct PolyfillConfig {
+     bool texture_sample_compare_2d_polyfill = false;
+     bool cooperative_matrix_stride_is_matrix_elements = false;
+     bool replace_workgroup_atomic_store_with_exchange = false;
++    /// node-openxr: lower `step(edge, x)` to `select(0, 1, edge <= x)`, as WGSL defines it,
++    /// instead of GLSL.std.450 Step ("0 if x < edge, else 1"), which differs when x is NaN.
++    bool step_as_select = true;
+     bool rerun = false;
+ };
+ 

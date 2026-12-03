@@ -27,7 +27,7 @@ const dawn = require('@kirknock/node-openxr-dawn'); // { create, globals, xr }
 | Repository | https://dawn.googlesource.com/dawn |
 | Branch | `main` (first in Chromium release branch `chromium/8144`) |
 | Commit | [`0a17724d8378360d9c2235d87a5d6e19a6b6b262`](https://dawn.googlesource.com/dawn/+/0a17724d8378360d9c2235d87a5d6e19a6b6b262) (2026-11-04) |
-| Patches | `third_party/dawn/patches/0001-openxr-swapchain-interop.patch`, `0002-tier1-storage-formats-without-feature.patch` |
+| Patches | `third_party/dawn/patches/0001-openxr-swapchain-interop.patch`, `0002-tier1-storage-formats-without-feature.patch`, `0003-wgsl-step-as-select.patch` |
 
 The commit is pinned in `third_party/dawn/COMMIT`; update this table when it changes.
 
@@ -50,6 +50,13 @@ The commit is pinned in `third_party/dawn/COMMIT`; update this table when it cha
   browser's WebGPU would report a validation error. Babylon.js's IBL shadows
   need this: they write their voxel grid to an `r8unorm` 3D storage texture
   without checking for the feature.
+- **0003, `step()` as WGSL defines it:** WGSL's `step(edge, x)` is 1 if
+  `edge <= x`, else 0, so a NaN `x` gives 0, as on D3D and Metal. Tint turned
+  it into SPIR-V's GLSL `Step` ("0 if `x < edge`"), which gives 1 for NaN.
+  Tint's SPIR-V builtin polyfill now lowers it to `select(0, 1, edge <= x)`,
+  identical for every other value. Babylon.js's SSAO2 shader computes with NaN
+  where nothing is drawn, and on Mesa's lavapipe the old `Step` turned the
+  empty background black.
 
 ## Building
 
