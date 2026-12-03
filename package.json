@@ -1,6 +1,6 @@
 {
   "name": "@kirknock/node-openxr-dawn",
-  "version": "0.3.3",
+  "version": "0.3.5",
   "description": "Patched dawn.node for Linux x64 (glibc): WebGPU rendering into OpenXR swapchain images. Built by scripts/build-dawn-node.sh.",
   "keywords": [
     "webgpu",
