@@ -27,9 +27,29 @@ const dawn = require('@kirknock/node-openxr-dawn'); // { create, globals, xr }
 | Repository | https://dawn.googlesource.com/dawn |
 | Branch | `main` (first in Chromium release branch `chromium/8144`) |
 | Commit | [`0a17724d8378360d9c2235d87a5d6e19a6b6b262`](https://dawn.googlesource.com/dawn/+/0a17724d8378360d9c2235d87a5d6e19a6b6b262) (2026-11-04) |
-| Patches | `third_party/dawn/patches/0001-openxr-swapchain-interop.patch` |
+| Patches | `third_party/dawn/patches/0001-openxr-swapchain-interop.patch`, `0002-tier1-storage-formats-without-feature.patch` |
 
 The commit is pinned in `third_party/dawn/COMMIT`; update this table when it changes.
+
+### What the patches change
+
+- **0001, OpenXR swapchain interop:** the Vulkan backend can create its instance
+  and device through `XR_KHR_vulkan_enable2`, and wrap OpenXR swapchain
+  `VkImage`s as WebGPU textures.
+- **0002, the storage formats of `texture-formats-tier1` without the feature:**
+  Dawn offers `texture-formats-tier1` only when the GPU supports every format
+  it covers, including rendering and blending the snorm formats. Without the
+  feature, none of its formats can be a storage texture, so `r8unorm` storage
+  textures fail even on GPUs that support them. Mesa's lavapipe, for one,
+  supports every format as a storage image but can't blend snorm formats.
+  With this patch, the Vulkan backend accepts each of these formats as a
+  read-only or write-only storage texture when the GPU reports
+  `shaderStorageImageExtendedFormats` and `STORAGE_IMAGE` support for it.
+  The device's features stay as Dawn reports them, so `texture-formats-tier1`
+  is still missing on such GPUs. Dawn now accepts those textures, where a
+  browser's WebGPU would report a validation error. Babylon.js's IBL shadows
+  need this: they write their voxel grid to an `r8unorm` 3D storage texture
+  without checking for the feature.
 
 ## Building
 
